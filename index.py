@@ -1,0 +1,421 @@
+# -*- coding: utf-8 -*-
+"""
+Обновлятор полки UnderMind.
+
+Раз в сутки (по таймеру Yandex Cloud Functions) берёт новые посты из открытой
+веб-версии канала https://t.me/s/qm_undermind и дописывает их на полку
+в Object Storage:
+  undermind/index.json        — новая запись в начало списка, пересчёт счётчиков;
+  undermind/texts/<год>.json  — полный текст поста;
+  undermind/latest.json       — 12 последних постов для главной;
+  undermind/report.json       — отчёт: что добавлено, что склеено, что пропущено.
+
+Ничего не скрывает сам: служебные на вид посты публикуются, но помечаются в отчёте.
+Скрыть пост можно, вписав его номер в undermind/hide.json (список чисел).
+
+Запуск:
+  в облаке — обработчик index.handler; у функции должен быть сервисный аккаунт
+  с ролью storage.editor на бакет. Ключи не нужны: берётся IAM-токен функции.
+  Переменные окружения: BUCKET (обязательно), PREFIX (по умолчанию undermind/).
+  локально для проверки — python3 index.py <папка-копия-полки>
+"""
+import gzip
+import html
+import json
+import os
+import re
+import sys
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+CHANNEL = 'qm_undermind'
+MSK = timezone(timedelta(hours=3))
+LATEST_N = 12
+EXCERPT = 258        # длина начала текста в карточке
+EXCERPT_TITLED = 200  # если у поста есть заголовок
+UA = 'Mozilla/5.0 (compatible; undermind-shelf/1.0)'
+
+
+# ---------------------------------------------------------------- хранилище
+
+class Store:
+    """Чтение и запись файлов полки: в бакете или в локальной папке."""
+
+    def __init__(self, bucket=None, prefix='undermind/', token=None, local_dir=None):
+        self.bucket, self.prefix, self.token, self.local = bucket, prefix, token, local_dir
+
+    def get(self, name):
+        if self.local:
+            p = os.path.join(self.local, name)
+            if not os.path.exists(p):
+                return None
+            with open(p, 'rb') as f:
+                data = f.read()
+        else:
+            req = urllib.request.Request(self._url(name), headers=self._auth())
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = r.read()
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return None
+                raise
+        if data[:2] == b'\x1f\x8b':
+            data = gzip.decompress(data)
+        return json.loads(data.decode('utf-8-sig'))
+
+    def put(self, name, obj, max_age=300):
+        body = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if self.local:
+            p = os.path.join(self.local, name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'wb') as f:
+                f.write(body)
+            return
+        headers = {}
+        headers.update({'Content-Type': 'application/json; charset=utf-8',
+                        'Cache-Control': 'public, max-age=%d' % max_age,
+                        'Content-Encoding': 'gzip'})
+        data = gzip.compress(body)
+        for auth in self._auth_variants():
+            h = dict(headers)
+            h.update(auth)
+            req = urllib.request.Request(self._url(name), data=data, headers=h, method='PUT')
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    r.read()
+                return
+            except urllib.error.HTTPError as e:
+                if e.code not in (401, 403):
+                    raise
+                last = e
+        raise last
+
+    def _url(self, name):
+        return 'https://storage.yandexcloud.net/%s/%s%s' % (self.bucket, self.prefix, name)
+
+    def _auth(self):
+        return {}  # файлы полки открыты на чтение, для GET токен не нужен
+
+    def _auth_variants(self):
+        # IAM-токен функции. В документации Object Storage имя заголовка не указано явно,
+        # поэтому пробуем оба принятых в Yandex Cloud способа.
+        if not self.token:
+            return [{}]
+        return [{'Authorization': 'Bearer ' + self.token}, {'X-YaCloud-SubjectToken': self.token}]
+
+
+# ---------------------------------------------------------------- канал
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept-Language': 'ru'})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode('utf-8', 'replace')
+
+
+def html_to_text(raw):
+    def link(m):
+        href, text = html.unescape(m.group(1)), m.group(2)
+        plain = re.sub(r'<[^>]+>', '', text)
+        if href.startswith('http') and html.unescape(plain).strip() not in (href, href.split('://', 1)[-1]):
+            return '%s (%s)' % (text, href)
+        return text
+    s = re.sub(r'<a [^>]*href="([^"]+)"[^>]*>(.*?)</a>', link, raw, flags=re.S)
+    s = re.sub(r'<br\s*/?>', '\n', s)
+    s = re.sub(r'<[^>]+>', '', s)
+    s = html.unescape(s).replace('\xa0', ' ')
+    s = '\n'.join(line.rstrip() for line in s.split('\n'))
+    return re.sub(r'\n{4,}', '\n\n\n', s).strip()
+
+
+def parse_page(page):
+    """Список сообщений страницы: номер, время, текст, есть ли вложения, служебное ли."""
+    out = []
+    for block in re.split(r'(?=<div class="tgme_widget_message_wrap)', page)[1:]:
+        m = re.search(r'data-post="%s/(\d+)"' % CHANNEL, block)
+        if not m:
+            continue
+        t = re.search(r'<time[^>]+datetime="([^"]+)"', block)
+        txt = re.search(r'<div class="tgme_widget_message_text js-message_text"[^>]*>(.*?)</div>\s*'
+                        r'(?:<div class="tgme_widget_message_(?:footer|reactions|link_preview)|<a class="tgme_widget_message_link_preview)',
+                        block, re.S)
+        out.append({
+            'id': int(m.group(1)),
+            'time': datetime.fromisoformat(t.group(1)) if t else None,
+            'text': html_to_text(txt.group(1)) if txt else '',
+            'media': any('tgme_widget_message_' + k in block for k in
+                         ('photo', 'video', 'document', 'voice', 'audio', 'roundvideo', 'sticker', 'poll')),
+            'service': 'service_message' in block or ' pinned «' in block[:4000] and not txt,
+        })
+    return out
+
+
+def fetch_since(last_seen, max_pages=15):
+    """Сообщения новее last_seen плюс несколько предыдущих (для склейки продолжений)."""
+    msgs, before = {}, None
+    for _ in range(max_pages):
+        url = 'https://t.me/s/%s' % CHANNEL + ('?before=%d' % before if before else '')
+        page = parse_page(fetch(url))
+        if not page:
+            break
+        for x in page:
+            msgs[x['id']] = x
+        low = min(x['id'] for x in page)
+        if low <= last_seen or (before is not None and low >= before):
+            break
+        before = low
+    return [msgs[k] for k in sorted(msgs)]
+
+
+# ---------------------------------------------------------------- разбор
+
+QUOTES = '"«“„\''
+
+
+def is_continuation(prev, cur):
+    """Правила склейки из README полки."""
+    if not prev or not prev['time'] or not cur['time']:
+        return False
+    a, b = prev['text'], cur['text']
+    if not b or b[0] in QUOTES:
+        return False
+    gap = (cur['time'] - prev['time']).total_seconds()
+    if gap < 0:
+        return False
+    if b.startswith('Продолжение'):
+        return True
+    if gap <= 15 * 60 and b[0].islower():
+        return True
+    if gap <= 2 * 60 and len(a) > 3500:
+        return True
+    if gap <= 3 * 60 and a.rstrip()[-1:] in (':', ','):
+        return True
+    return False
+
+
+def split_title(text):
+    """Заголовок — короткая первая строка автора перед основным текстом."""
+    first, _, rest = text.partition('\n')
+    first = re.sub(r'\s{2,}', ' ', first.strip())
+    if (rest.strip() and 3 <= len(first) <= 90 and first[0] not in QUOTES and not first[0].islower()
+            and not re.match(r'(Михаил|Здравствуйте|Добр\w+|Привет)', first)):
+        return first.rstrip(':').strip(), rest
+    return '', text
+
+
+def excerpt(text, limit=EXCERPT):
+    s = re.sub(r'\s+', ' ', text).strip()
+    if len(s) <= limit + 2:
+        return s
+    cut = s[:limit]
+    sp = cut.rfind(' ')
+    return (cut[:sp] if sp > limit - 40 else cut).rstrip(' ,.;:-') + '…'
+
+
+# Слова, по которым ставится тип материала (индексы — по index.json, «types»).
+TYPE_RULES = [
+    ('Отзывы', r'^[%s]|\bотзыв' % QUOTES),
+    ('Тестирование', r'тестирован|\bтестов\w*|\bтест\b'),
+    ('Самоделки', r'самодел(?:к|ок)'),
+    ('Цены и акции', r'\bцен[аыуе]\b|стоимост|скидк|\bакци[яиюей]|\$\d'),
+    ('Вебинары и эфиры', r'вебинар|\bэфир'),
+    ('Семинары', r'семинар'),
+    ('Модули', r'\bмодул'),
+    ('Описание', r'\bописани'),
+    ('Инструкция', r'инструкц|как (?:носить|использовать|работать с)'),
+    ('Ответы на вопросы', r'\bвопрос'),
+    ('Аудиофайлы', r'аудио'),
+    ('Чудесный Расклад', r'расклад'),
+]
+# Изделия, чьи названия — обычные слова: ищем только рядом со словами «изделие», «самоделка» и т. п.
+GENERIC = {'Любовь', 'Нити', 'Женское', 'Мужское', 'Река', 'Цифры', 'ПК', 'Прото', 'Небо', 'Оздоровительная',
+           'Очистительная', 'Перезагрузка подсознания', 'Чрезвычайная ситуация', 'Путь к цели', 'Бизнес Коннект',
+           'Кармическое исцеление', 'Изучение языков', 'Потоки времени', 'Другие изделия', 'Браслет Жизни: общие материалы'}
+EXTRA_ALIASES = {'Л-ринг': [r'л-?ринг', r'l-?ring'], 'Чудо 2': [r'чуд[оа]\s*-?\s*2'], 'Джин / Джинни': [r'джинн?и?\b'],
+                 'АМБ3': [r'амб\s*-?\s*3'], 'Небо2': [r'небо\s*-?\s*2'], 'ПК-Левелс': [r'пк\s*-?\s*левелс'],
+                 'Энергия2 (Э2)': [r'энерги[яи]\s*-?\s*2'], 'Энергия3': [r'энерги[яи]\s*-?\s*3']}
+CONTEXT = r'(?:издели\w*|самоделк\w*|кулон\w*|браслет\w*|кольц\w*|модул\w*|трансляци\w*)\s+[«"“]?'
+
+
+def product_patterns(products):
+    pats = []
+    for idx, pr in enumerate(products):
+        label = pr['label']
+        if label in GENERIC:
+            core = re.escape(label.split(' / ')[0])
+            pats.append((idx, re.compile(CONTEXT + core, re.I)))
+            continue
+        alts = list(EXTRA_ALIASES.get(label, []))
+        for name in label.split(' / '):
+            name = re.sub(r'\s*\(.*\)', '', name).strip()
+            stem = name[:-1] if len(name) > 4 and name[-1].lower() in 'аяоеиы' else name
+            alts.append(re.escape(stem) + r'\w{0,3}')
+        pats.append((idx, re.compile(r'(?<![\w-])(?:%s)(?![\w])' % '|'.join(alts), re.I)))
+    return pats
+
+
+def tag(text, index, prod_pats, prod_to_shop):
+    types = [t['label'] for t in index['types']]
+    low = text.lower()
+    head = low[:400]  # тип смотрим по началу поста, иначе длинные тексты получают всё подряд
+    ty = [types.index(name) for name, rx in TYPE_RULES if name in types and re.search(rx, text[:400] if rx.startswith('^') else head, re.M)]
+    p = [idx for idx, rx in prod_pats if rx.search(text)]
+    # «Чудо» не ставим, если нашлось только «Чудо 2»
+    labels = [x['label'] for x in index['products']]
+    if 'Чудо' in labels and 'Чудо 2' in labels:
+        c1, c2 = labels.index('Чудо'), labels.index('Чудо 2')
+        if c1 in p and c2 in p and not re.search(r'чуд[оа](?!\s*-?\s*2)', low):
+            p.remove(c1)
+    if not ty:
+        ty = [types.index('Комментарии автора')] if 'Комментарии автора' in types else []
+    rev = types.index('Отзывы') if 'Отзывы' in types else -1
+    tst = types.index('Тестирование') if 'Тестирование' in types else -1
+    r = list(p) if rev in ty else []
+    tr = list(p) if rev in ty and tst in ty else []
+    l = sorted({prod_to_shop[x] for x in p if x in prod_to_shop})
+    return ty, p, r, tr, l
+
+
+def product_shop_map(index):
+    """Какому пункту справочника магазина соответствует изделие — по уже размеченным постам."""
+    votes = {}
+    for post in index['posts']:
+        if len(post.get('p', [])) == 1 and len(post.get('l', [])) == 1:
+            votes.setdefault(post['p'][0], {}).setdefault(post['l'][0], 0)
+            votes[post['p'][0]][post['l'][0]] += 1
+    return {p: max(v, key=v.get) for p, v in votes.items()}
+
+
+SERVICE_HINTS = r'(будет позже|чуть позже|завтра (?:добавлю|выложу)|карта дня|смена цепоч|начинаем эфир|эфир через|вебинар (?:начн|через|сегодня|завтра))'
+
+
+# ---------------------------------------------------------------- основная работа
+
+def run(store, now=None):
+    now = now or datetime.now(MSK)
+    index = store.get('index.json')
+    if not index:
+        raise RuntimeError('нет index.json на полке')
+    hide = set(store.get('hide.json') or [])
+    posts = index['posts']
+    known = {}
+    for post in posts:
+        for mid in post.get('m') or [post['i']]:
+            known[mid] = post
+    last_seen = max(index.get('last_seen', 0), max(known))
+
+    msgs = fetch_since(last_seen)
+    prod_pats = product_patterns(index['products'])
+    prod_to_shop = product_shop_map(index)
+    texts_cache = {}
+
+    def texts_for(year):
+        if year not in texts_cache:
+            texts_cache[year] = store.get('texts/%s.json' % year) or {}
+        return texts_cache[year]
+
+    report = {'run': now.isoformat(timespec='seconds'), 'last_seen_before': last_seen,
+              'added': [], 'merged': [], 'skipped': [], 'check': []}
+    new_posts, prev_msg = [], None
+    owner = {}  # номер сообщения -> запись (для склейки)
+    for msg in msgs:
+        if msg['service'] or (not msg['text'] and msg['id'] > last_seen):
+            if msg['id'] > last_seen:
+                report['skipped'].append({'i': msg['id'], 'why': 'служебное сообщение' if msg['service'] else 'без текста (файл, фото или видео)'})
+            continue
+        if not msg['text']:
+            continue
+        if msg['id'] <= last_seen:
+            prev_msg = msg
+            continue
+        target = None
+        if prev_msg and is_continuation(prev_msg, msg):
+            target = owner.get(prev_msg['id']) or known.get(prev_msg['id'])
+        if target is not None:
+            year = target['d'][:4]
+            tx = texts_for(year)
+            tx[str(target['i'])] = (tx.get(str(target['i']), '') + '\n\n' + msg['text']).strip()
+            target['m'] = sorted(set((target.get('m') or [target['i']]) + [msg['id']]))
+            body = split_title(tx[str(target['i'])])[1] if target.get('t') else tx[str(target['i'])]
+            target['x'] = excerpt(body, EXCERPT_TITLED if target.get('t') else EXCERPT)
+            owner[msg['id']] = target
+            report['merged'].append({'i': msg['id'], 'into': target['i']})
+        else:
+            d = msg['time'].astimezone(MSK).strftime('%Y-%m-%d')
+            title, body = split_title(msg['text'])
+            ty, p, r, tr, l = tag(msg['text'], index, prod_pats, prod_to_shop)
+            post = {'i': msg['id'], 'd': d, 't': title, 'x': excerpt(body, EXCERPT_TITLED if title else EXCERPT), 'ty': ty, 'p': p, 'r': r, 'tr': tr}
+            if l:
+                post['l'] = l
+            texts_for(d[:4])[str(msg['id'])] = msg['text']
+            new_posts.append(post)
+            owner[msg['id']] = post
+            flags = []
+            if re.search(SERVICE_HINTS, msg['text'], re.I) or len(msg['text']) < 40:
+                flags.append('возможно служебное — решите, оставить ли')
+            if not p:
+                flags.append('изделие не определилось')
+            report['added'].append({'i': msg['id'], 'd': d, 'tipy': [index['types'][k]['label'] for k in ty],
+                                    'izdeliya': [index['products'][k]['label'] for k in p],
+                                    'nachalo': msg['text'][:120], 'flags': flags,
+                                    'telegram': 'https://t.me/%s/%d' % (CHANNEL, msg['id'])})
+            if flags:
+                report['check'].append(msg['id'])
+        prev_msg = msg
+
+    # новые посты — в начало, сверху самые свежие; скрытые по hide.json — убрать
+    posts[:0] = sorted(new_posts, key=lambda x: -x['i'])
+    if hide:
+        removed = [x['i'] for x in posts if x['i'] in hide]
+        posts[:] = [x for x in posts if x['i'] not in hide]
+        report['hidden_by_list'] = removed
+    index['last_seen'] = max([last_seen] + [m['id'] for m in msgs])
+    index['generated'] = now.strftime('%Y-%m-%d')
+    recount(index)
+
+    changed = bool(new_posts or report['merged'] or report.get('hidden_by_list'))
+    if changed:
+        for year, tx in texts_cache.items():
+            store.put('texts/%s.json' % year, tx, max_age=3600)
+        store.put('index.json', index, max_age=300)
+        store.put('latest.json', make_latest(index), max_age=300)
+    old = store.get('report.json') or {}
+    history = ([report] + old.get('history', []))[:30]
+    store.put('report.json', {'last': report, 'history': history}, max_age=60)
+    return report
+
+
+def recount(index):
+    for t in index['types']:
+        t['n'] = 0
+    for p in index['products']:
+        p['n'] = 0
+    years = set()
+    for post in index['posts']:
+        for k in post.get('ty', []):
+            index['types'][k]['n'] += 1
+        for k in post.get('p', []):
+            index['products'][k]['n'] += 1
+        years.add(post['d'][:4])
+    index['years'] = sorted(years, reverse=True)
+
+
+def make_latest(index):
+    types = [t['label'] for t in index['types']]
+    prods = [p['label'] for p in index['products']]
+    out = []
+    for post in index['posts'][:LATEST_N]:
+        out.append({'i': post['i'], 'd': post['d'], 't': post['t'], 'x': post['x'],
+                    'ty': [types[k] for k in post.get('ty', [])], 'p': [prods[k] for k in post.get('p', [])]})
+    return {'channel': index.get('channel', 'https://t.me/%s' % CHANNEL), 'posts': out}
+
+
+def handler(event, context):
+    token = (getattr(context, 'token', None) or {}).get('access_token')
+    store = Store(bucket=os.environ['BUCKET'], prefix=os.environ.get('PREFIX', 'undermind/'), token=token)
+    report = run(store)
+    return {'statusCode': 200, 'body': json.dumps({k: report[k] for k in ('added', 'merged', 'skipped', 'check')}, ensure_ascii=False)}
+
+
+if __name__ == '__main__':
+    print(json.dumps(run(Store(local_dir=sys.argv[1])), ensure_ascii=False, indent=1))
