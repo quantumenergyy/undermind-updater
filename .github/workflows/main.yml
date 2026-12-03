@@ -25,7 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: |
+      - env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
           if [ ! -f docs/index.json ]; then
             mkdir -p docs/texts
             mv index.json latest.json report.json docs/ 2>/dev/null || true
