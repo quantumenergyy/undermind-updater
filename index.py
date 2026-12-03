@@ -228,13 +228,30 @@ TYPE_RULES = [
     ('Чудесный Расклад', r'расклад'),
 ]
 # Изделия, чьи названия — обычные слова: ищем только рядом со словами «изделие», «самоделка» и т. п.
-GENERIC = {'Любовь', 'Нити', 'Женское', 'Мужское', 'Река', 'Цифры', 'ПК', 'Прото', 'Небо', 'Оздоровительная',
+GENERIC = {'Чудо', 'Любовь', 'Нити', 'Женское', 'Мужское', 'Река', 'Цифры', 'ПК', 'Прото', 'Небо', 'Оздоровительная',
            'Очистительная', 'Перезагрузка подсознания', 'Чрезвычайная ситуация', 'Путь к цели', 'Бизнес Коннект',
            'Кармическое исцеление', 'Изучение языков', 'Потоки времени', 'Другие изделия', 'Браслет Жизни: общие материалы'}
 EXTRA_ALIASES = {'Л-ринг': [r'л-?ринг', r'l-?ring'], 'Чудо 2': [r'чуд[оа]\s*-?\s*2'], 'Джин / Джинни': [r'джинн?и?\b'],
                  'АМБ3': [r'амб\s*-?\s*3'], 'Небо2': [r'небо\s*-?\s*2'], 'ПК-Левелс': [r'пк\s*-?\s*левелс'],
                  'Энергия2 (Э2)': [r'энерги[яи]\s*-?\s*2'], 'Энергия3': [r'энерги[яи]\s*-?\s*3']}
 CONTEXT = r'(?:издели\w*|самоделк\w*|кулон\w*|браслет\w*|кольц\w*|модул\w*|трансляци\w*)\s+[«"“]?'
+
+# 5 правил склейки модулей с родительскими изделиями (из ИСТОРИЯ_РЕШЕНИЙ.md).
+MODULE_RULES = [
+    ('Небо2', ('РПВД', 'Дефрагментатор', 'Баланс', 'Гармония', 'Дверь', 'Исцеление Правое'),
+     [r'\bрпвд\b', r'\bдефрагментатор\w*', r'\bисцелени\w*\s+прав\w*',
+      CONTEXT + r'(?:баланс\w*|гармони\w*|двер\w*)(?![\w-])']),
+    ('ПК-Левелс', ('Барьер', 'М-Сигнал', 'Разблокировка'),
+     [r'(?<![\w-])м\s*-?\s*сигнал\w*', CONTEXT + r'(?:барьер\w*|разблокировк\w*)(?![\w-])']),
+    ('Матрёшка', ('Кудесник снов',),
+     [r'\bкудесник\w*\s+снов\b']),
+    ('Северное Сияние', ('Синхронизация полушарий',),
+     [r'\bсинхронизаци\w*\s+полушар\w*']),
+    ('Панацея', ('Энергия-ПП1',),
+     [r'\bэнерги\w*\s*-?\s*пп\s*-?\s*1\b', CONTEXT + r'пп\s*-?\s*1\b']),
+]
+MODULE_TO_PARENT = {m.lower(): parent for parent, modules, _ in MODULE_RULES for m in modules}
+GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
 
 
 def product_patterns(products):
@@ -251,7 +268,20 @@ def product_patterns(products):
             stem = name[:-1] if len(name) > 4 and name[-1].lower() in 'аяоеиы' else name
             alts.append(re.escape(stem) + r'\w{0,3}')
         pats.append((idx, re.compile(r'(?<![\w-])(?:%s)(?![\w])' % '|'.join(alts), re.I)))
+    labels = [pr['label'] for pr in products]
+    for parent, _, mod_rxs in MODULE_RULES:
+        if parent in labels:
+            p_idx = labels.index(parent)
+            pats.append((p_idx, re.compile('|'.join(mod_rxs), re.I)))
     return pats
+
+
+def _dedupe(seq):
+    out = []
+    for x in seq:
+        if x not in out:
+            out.append(x)
+    return out
 
 
 def tag(text, index, prod_pats, prod_to_shop):
@@ -259,12 +289,12 @@ def tag(text, index, prod_pats, prod_to_shop):
     low = text.lower()
     head = low[:400]  # тип смотрим по началу поста, иначе длинные тексты получают всё подряд
     ty = [types.index(name) for name, rx in TYPE_RULES if name in types and re.search(rx, text[:400] if rx.startswith('^') else head, re.M)]
-    p = [idx for idx, rx in prod_pats if rx.search(text)]
+    p = _dedupe(idx for idx, rx in prod_pats if rx.search(text))
     # «Чудо» не ставим, если нашлось только «Чудо 2»
     labels = [x['label'] for x in index['products']]
     if 'Чудо' in labels and 'Чудо 2' in labels:
         c1, c2 = labels.index('Чудо'), labels.index('Чудо 2')
-        if c1 in p and c2 in p and not re.search(r'чуд[оа](?!\s*-?\s*2)', low):
+        if c1 in p and c2 in p and not re.search(CONTEXT + r'чуд[оа](?!\s*-?\s*2)', low):
             p.remove(c1)
     if not ty:
         ty = [types.index('Комментарии автора')] if 'Комментарии автора' in types else []
@@ -274,6 +304,118 @@ def tag(text, index, prod_pats, prod_to_shop):
     tr = list(p) if rev in ty and tst in ty else []
     l = sorted({prod_to_shop[x] for x in p if x in prod_to_shop})
     return ty, p, r, tr, l
+
+
+def _build_gemini_prompt(text, type_labels, prod_labels):
+    module_lines = '\n'.join(
+        '- %s -> %s' % (', '.join(mods), parent)
+        for parent, mods, _ in MODULE_RULES
+    )
+    return (
+        'Ты — разметчик постов Telegram-канала Quantum Magic (UnderMind).\n'
+        'Определи теги для текста поста ниже и верни ТОЛЬКО валидный JSON.\n\n'
+        'Допустимые типы материалов (выбирай ТОЛЬКО точные названия из этого списка):\n'
+        + json.dumps(type_labels, ensure_ascii=False) + '\n\n'
+        'Допустимые изделия (выбирай ТОЛЬКО точные названия из этого списка):\n'
+        + json.dumps(prod_labels, ensure_ascii=False) + '\n\n'
+        'Правила склейки модулей с родительскими изделиями (указывай родительское изделие вместо модуля):\n'
+        + module_lines + '\n\n'
+        'Строгие правила разметки:\n'
+        '1. Игнорируй отрицания (например, «не про Навигатор», «не все про Навигатор», «кроме Чуда») — '
+        'не добавляй изделие, если автор пишет, что речь не о нём.\n'
+        '2. Игнорируй разговорные, образные и общие слова (например, «типа чудо же!», «просто любовь», '
+        '«чистое небо», «река жизни», «нить повествования»), если они не обозначают конкретное изделие или программу.\n'
+        '3. Если ни один тип материала не подходит явно, укажи ["Комментарии автора"].\n'
+        '4. Поле "review_products" заполняй только если среди типов есть "Отзывы" — укажи только те изделия из '
+        '"products", на которые в посте реально есть отзыв (иначе []).\n'
+        '5. Поле "test_review_products" заполняй только если среди типов есть и "Отзывы", и "Тестирование" — '
+        'укажи изделия из "review_products", отзывы на которые относятся к тестированию (иначе []).\n\n'
+        'Верни JSON строго вида:\n'
+        '{"types": [...], "products": [...], "review_products": [...], "test_review_products": [...]}\n\n'
+        'Текст поста:\n' + text
+    )
+
+
+def tag_gemini(text, index, prod_to_shop, api_key):
+    type_labels = [t['label'] for t in index['types']]
+    prod_labels = [p['label'] for p in index['products']]
+    prompt = _build_gemini_prompt(text, type_labels, prod_labels)
+    payload = {
+        'contents': [{'parts': [{'text': prompt}]}],
+        'generationConfig': {
+            'temperature': 0.1,
+            'responseMimeType': 'application/json',
+            'responseSchema': {
+                'type': 'OBJECT',
+                'properties': {
+                    'types': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+                    'products': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+                    'review_products': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+                    'test_review_products': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+                },
+                'required': ['types', 'products', 'review_products', 'test_review_products'],
+            },
+        },
+    }
+    req = urllib.request.Request(
+        GEMINI_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        headers={'Content-Type': 'application/json; charset=utf-8', 'x-goog-api-key': api_key},
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = json.loads(resp.read().decode('utf-8'))
+    parts = raw['candidates'][0]['content']['parts']
+    txt = ''.join(pt.get('text', '') for pt in parts if not pt.get('thought')).strip()
+    if txt.startswith('```'):
+        txt = re.sub(r'^```(?:json)?\s*|\s*```$', '', txt, flags=re.S).strip()
+    data = json.loads(txt)
+    if not isinstance(data, dict):
+        raise ValueError('ожидался JSON-объект от Gemini')
+
+    def norm_prods(items):
+        out = []
+        for item in items or []:
+            if not isinstance(item, str):
+                continue
+            name = MODULE_TO_PARENT.get(item.strip().lower(), item.strip())
+            if name in prod_labels:
+                idx = prod_labels.index(name)
+                if idx not in out:
+                    out.append(idx)
+        return out
+
+    ty = _dedupe(type_labels.index(t) for t in (data.get('types') or []) if isinstance(t, str) and t in type_labels)
+    if not ty and 'Комментарии автора' in type_labels:
+        ty = [type_labels.index('Комментарии автора')]
+    p = norm_prods(data.get('products'))
+    rev_idx = type_labels.index('Отзывы') if 'Отзывы' in type_labels else -1
+    tst_idx = type_labels.index('Тестирование') if 'Тестирование' in type_labels else -1
+    r = norm_prods(data.get('review_products')) if rev_idx in ty else []
+    for idx in r:
+        if idx not in p:
+            p.append(idx)
+    if rev_idx in ty and tst_idx in ty:
+        raw_tr = data.get('test_review_products')
+        tr = norm_prods(raw_tr) if raw_tr is not None else list(r)
+        for idx in tr:
+            if idx not in r:
+                r.append(idx)
+            if idx not in p:
+                p.append(idx)
+    else:
+        tr = []
+    l = sorted({prod_to_shop[x] for x in p if x in prod_to_shop})
+    return ty, p, r, tr, l
+
+
+def tag_post(text, index, prod_pats, prod_to_shop, api_key=None):
+    if api_key:
+        try:
+            return tag_gemini(text, index, prod_to_shop, api_key)
+        except Exception as e:
+            print('Gemini tagger fallback:', type(e).__name__, str(e), file=sys.stderr)
+    return tag(text, index, prod_pats, prod_to_shop)
 
 
 def product_shop_map(index):
@@ -307,6 +449,7 @@ def run(store, now=None):
     msgs = fetch_since(last_seen)
     prod_pats = product_patterns(index['products'])
     prod_to_shop = product_shop_map(index)
+    api_key = os.environ.get('GEMINI_API_KEY', '').strip()
     texts_cache = {}
 
     def texts_for(year):
@@ -343,7 +486,7 @@ def run(store, now=None):
         else:
             d = msg['time'].astimezone(MSK).strftime('%Y-%m-%d')
             title, body = split_title(msg['text'])
-            ty, p, r, tr, l = tag(msg['text'], index, prod_pats, prod_to_shop)
+            ty, p, r, tr, l = tag_post(msg['text'], index, prod_pats, prod_to_shop, api_key=api_key)
             post = {'i': msg['id'], 'd': d, 't': title, 'x': excerpt(body, EXCERPT_TITLED if title else EXCERPT), 'ty': ty, 'p': p, 'r': r, 'tr': tr}
             if l:
                 post['l'] = l
