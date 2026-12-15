@@ -522,6 +522,8 @@ def run(store, now=None):
             store.put('texts/%s.json' % year, tx, max_age=3600)
         store.put('index.json', index, max_age=300)
         store.put('latest.json', make_latest(index), max_age=300)
+    if changed or not store.get('feed_first.json'):
+        store.put('feed_first.json', make_feed_first(index, texts_cache, store), max_age=300)
     old = store.get('report.json') or {}
     history = ([report] + old.get('history', []))[:30]
     store.put('report.json', {'last': report, 'history': history}, max_age=60)
@@ -551,6 +553,31 @@ def make_latest(index):
         out.append({'i': post['i'], 'd': post['d'], 't': post['t'], 'x': post['x'],
                     'ty': [types[k] for k in post.get('ty', [])], 'p': [prods[k] for k in post.get('p', [])]})
     return {'channel': index.get('channel', 'https://t.me/%s' % CHANNEL), 'posts': out}
+
+
+def make_feed_first(index, texts_cache, store, limit=10):
+    first_posts = index['posts'][:limit]
+    texts = {}
+    for post in first_posts:
+        y = post['d'][:4]
+        if y not in texts_cache:
+            texts_cache[y] = store.get('texts/%s.json' % y) or {}
+        pid = str(post['i'])
+        if pid in texts_cache[y]:
+            texts[pid] = texts_cache[y][pid]
+    out = {
+        'channel': index.get('channel', 'https://t.me/%s' % CHANNEL),
+        'types': index['types'],
+        'products': index['products'],
+        'years': index['years'],
+        'total': len(index['posts']),
+        'posts': first_posts,
+        'texts': texts,
+    }
+    for k in ('shop', 'buy_base', 'sam_base'):
+        if k in index:
+            out[k] = index[k]
+    return out
 
 
 def handler(event, context):
