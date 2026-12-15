@@ -494,6 +494,9 @@ def run(store, now=None):
             post = {'i': msg['id'], 'd': d, 't': title, 'x': excerpt(body, EXCERPT_TITLED if title else EXCERPT), 'ty': ty, 'p': p, 'r': r, 'tr': tr}
             if l:
                 post['l'] = l
+            tz_idx = next((i for i, t in enumerate(index['types']) if t['label'] == 'Трансляционная зарядка'), -1)
+            if (tz_idx > -1 and tz_idx in ty) or re.search(r'трансляц', msg['text'], re.I):
+                post['tr_s'] = 1
             texts_for(d[:4])[str(msg['id'])] = msg['text']
             new_posts.append(post)
             owner[msg['id']] = post
