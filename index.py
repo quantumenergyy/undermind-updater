@@ -124,6 +124,7 @@ def html_to_text(raw):
     s = re.sub(r'<br\s*/?>', '\n', s)
     s = re.sub(r'<[^>]+>', '', s)
     s = html.unescape(s).replace('\xa0', ' ')
+    s = re.sub(r'\n*\s*Please open Telegram to view this post\s*\n\s*VIEW IN TELEGRAM\s*\([^)]+\)\s*', '', s, flags=re.I)
     s = '\n'.join(line.rstrip() for line in s.split('\n'))
     return re.sub(r'\n{4,}', '\n\n\n', s).strip()
 
@@ -254,7 +255,51 @@ MODULE_RULES = [
      [r'\bэнерги\w*\s*-?\s*пп\s*-?\s*1\b', CONTEXT + r'пп\s*-?\s*1\b']),
 ]
 MODULE_TO_PARENT = {m.lower(): parent for parent, modules, _ in MODULE_RULES for m in modules}
-GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
+GEMINI_PREFERRED = ('gemini-3.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite', 'gemini-2.5-flash')
+_GEMINI_MODEL_CACHE = {}
+
+
+def resolve_gemini_model(api_key):
+    """Автоматически выбирает живую Flash-модель Gemini, доступную этому ключу."""
+    if not api_key:
+        return None, 'no GEMINI_API_KEY'
+    if api_key in _GEMINI_MODEL_CACHE:
+        return _GEMINI_MODEL_CACHE[api_key]
+    try:
+        req = urllib.request.Request(
+            GEMINI_API_BASE + '/models',
+            headers={'x-goog-api-key': api_key},
+            method='GET',
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        available = [
+            m['name'].replace('models/', '')
+            for m in data.get('models', [])
+            if 'generateContent' in (m.get('supportedGenerationMethods') or [])
+        ]
+        for pref in GEMINI_PREFERRED:
+            if pref in available:
+                _GEMINI_MODEL_CACHE[api_key] = (pref, None)
+                return pref, None
+        # Любая актуальная текстовая flash-модель (не image/tts/audio/embedding)
+        flash = sorted(
+            (n for n in available if 'gemini' in n and 'flash' in n
+             and not any(x in n for x in ('image', 'tts', 'audio', 'live', 'embed', 'thinking'))),
+            reverse=True,
+        )
+        if flash:
+            _GEMINI_MODEL_CACHE[api_key] = (flash[0], None)
+            return flash[0], None
+        if available:
+            _GEMINI_MODEL_CACHE[api_key] = (available[0], None)
+            return available[0], None
+        err = 'no generateContent models returned'
+    except Exception as e:
+        err = '%s: %s' % (type(e).__name__, str(e)[:120])
+    _GEMINI_MODEL_CACHE[api_key] = (None, err)
+    return None, err
 
 
 def product_patterns(products):
@@ -325,7 +370,10 @@ def tag(text, index, prod_pats, prod_to_shop):
     r = list(p) if rev in ty else []
     tr = list(p) if rev in ty and tst in ty else []
     l = sorted({prod_to_shop[x] for x in p if x in prod_to_shop})
-    flags = {'tr_s': 1 if detect_online_translation(text) else 0, 'cat_s': cat_s}
+    tz_idx = types.index('Трансляционная зарядка') if 'Трансляционная зарядка' in types else -1
+    # Если пост про трансляционную зарядку физ. предметов, НЕ ставим tr_s на мимолётное сравнение с онлайн-трансляциями
+    is_tr_s = 0 if tz_idx in ty else (1 if detect_online_translation(text) else 0)
+    flags = {'tr_s': is_tr_s, 'cat_s': cat_s}
     return ty, p, r, tr, l, flags
 
 
@@ -369,10 +417,15 @@ def _build_gemini_prompt(text, type_labels, prod_labels):
         'или скидками на ВЕСЬ ассортимент (упоминается 8 и более разных изделий в виде перечня/прайса), '
         'верни "is_catalog_overview": true и НЕ вываливай все изделия в "products" (оставь "products": [] '
         'или укажи только 1–2 изделия, если о них есть отдельный акцент вне списка).\n'
-        '10. ОНЛАЙН-ТРАНСЛЯЦИИ ("is_online_translation"): ставь true ТОЛЬКО если в посте реально обсуждаются '
-        'онлайн-трансляции в личном кабинете (подписка/включение программ на человека, группу или помещение). '
-        'НЕ путай с «Трансляционной зарядкой» предметов и НЕ ставь на беглые перечисления вроде '
-        '«изделия/трансляции/самоделки дают пинок».\n'
+        '10. КРИТИЧНОЕ РАЗЛИЧИЕ (не путай эти три формата, см. quantum-energy.ru/zaryadka и /translation):\n'
+        '   • Трансляционная зарядка (/zaryadka) — программа переносится по фото на ЛИЧНЫЙ ФИЗИЧЕСКИЙ предмет человека '
+        '(браслет, кольцо, цепочка, кулон, пояс) и остаётся на нём НАВСЕГДА. Это НЕ онлайн-трансляция!\n'
+        '   • Физический кулон (/katalog) — готовое изделие Quantum Magic (25/40/50 мм), работает постоянно.\n'
+        '   • Онлайн-трансляции (/translation) — ВИРТУАЛЬНЫЕ изделия без физического носителя: программы включаются '
+        'дистанционно на человека/группу/помещение ПО ПОДПИСКЕ (по времени) в личном кабинете.\n'
+        '   Поле "is_online_translation" ставь true ТОЛЬКО если пост реально посвящён подписке/работе с онлайн-трансляциями '
+        'в личном кабинете. Если пост про зарядку предметов (даже если там вскользь сказано «тут путаница, для дома есть '
+        'трансляции на помещение» или «изделия/трансляции/самоделки»), ОБЯЗАТЕЛЬНО ставь "is_online_translation": false!\n'
         '11. Если ни один тип материала не подходит явно, укажи ["Комментарии автора"].\n'
         '12. Поле "review_products" заполняй только если среди типов есть "Отзывы" — укажи только те изделия из '
         '"products", на которые в посте реально есть отзыв (иначе []).\n'
@@ -385,7 +438,11 @@ def _build_gemini_prompt(text, type_labels, prod_labels):
     )
 
 
-def tag_gemini(text, index, prod_to_shop, api_key):
+def tag_gemini(text, index, prod_to_shop, api_key, model_name=None):
+    if not model_name:
+        model_name, err = resolve_gemini_model(api_key)
+        if not model_name:
+            raise RuntimeError(err or 'не удалось выбрать модель Gemini')
     type_labels = [t['label'] for t in index['types']]
     prod_labels = [p['label'] for p in index['products']]
     prompt = _build_gemini_prompt(text, type_labels, prod_labels)
@@ -409,8 +466,9 @@ def tag_gemini(text, index, prod_to_shop, api_key):
             },
         },
     }
+    url = '%s/models/%s:generateContent' % (GEMINI_API_BASE, model_name)
     req = urllib.request.Request(
-        GEMINI_URL,
+        url,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={'Content-Type': 'application/json; charset=utf-8', 'x-goog-api-key': api_key},
         method='POST',
@@ -471,8 +529,11 @@ def tag_gemini(text, index, prod_to_shop, api_key):
 def tag_post(text, index, prod_pats, prod_to_shop, api_key=None):
     if api_key:
         try:
-            res = tag_gemini(text, index, prod_to_shop, api_key)
-            return res + ('gemini',)
+            model_name, err = resolve_gemini_model(api_key)
+            if not model_name:
+                raise RuntimeError(err or 'no model')
+            res = tag_gemini(text, index, prod_to_shop, api_key, model_name=model_name)
+            return res + ('gemini (%s)' % model_name,)
         except Exception as e:
             err = '%s: %s' % (type(e).__name__, str(e)[:120])
             print('Gemini tagger fallback:', err, file=sys.stderr)
@@ -521,9 +582,13 @@ def run(store, now=None):
             texts_cache[year] = store.get('texts/%s.json' % year) or {}
         return texts_cache[year]
 
+    gemini_model, gemini_err = resolve_gemini_model(api_key) if api_key else (None, 'no GEMINI_API_KEY')
     report = {'run': now.isoformat(timespec='seconds'), 'last_seen_before': last_seen,
               'gemini_key': 'present' if api_key else 'missing',
+              'gemini_model': gemini_model,
               'added': [], 'merged': [], 'skipped': [], 'check': []}
+    if gemini_err and api_key:
+        report['gemini_error'] = gemini_err
     new_posts, prev_msg = [], None
     owner = {}  # номер сообщения -> запись (для склейки)
     for msg in msgs:
