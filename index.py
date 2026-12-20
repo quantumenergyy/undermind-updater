@@ -214,26 +214,28 @@ def excerpt(text, limit=EXCERPT):
 
 # Слова, по которым ставится тип материала (индексы — по index.json, «types»).
 TYPE_RULES = [
-    ('Отзывы', r'^[%s]|\bотзыв' % QUOTES),
-    ('Тестирование', r'тестирован|\bтестов\w*|\bтест\b'),
+    ('Отзывы', r'^[%s]|\bотзыв\w*\s+(?:на|за|о|про|приш[её]л|по)\b|забавные отзывы' % QUOTES),
+    ('Тестирование', r'тестирован|\bтестов\w*\s+(?:издели|новин|групп|запуск)|\bтест\b'),
+    ('Практикум', r'отзыв\w*\s+(?:на|за|о)\s+(?:год\s+)?практикум|практикум\w*\s+(?:—|-)?\s*(?:повыш|дорож|подорож|стоимост|тариф)|(?:год\s+практикума|повыш\w+\s+стоимость\s+вхождения)'),
     ('Самоделки', r'самодел(?:к|ок)'),
-    ('Цены и акции', r'\bцен[аыуе]\b|стоимост|скидк|\bакци[яиюей]|\$\d'),
-    ('Вебинары и эфиры', r'вебинар|\bэфир'),
+    ('Цены и акции', r'\bцен[аыуе]\b|стоимост|скидк|\bакци[яиюей]|\$\d|подорож|тариф'),
+    ('Вебинары и эфиры', r'вебинар|\bэфир|потрепал(?:ись|ся)|запись\s+(?:вышла|эфира|разговора|созвона)|мы\s+без\s+плана\s+вообще\s+созвонились'),
     ('Семинары', r'семинар'),
     ('Модули', r'\bмодул'),
-    ('Описание', r'\bописани'),
-    ('Инструкция', r'инструкц|как (?:носить|использовать|работать с)'),
-    ('Ответы на вопросы', r'\bвопрос'),
+    ('Описание', r'\bописани|в\s+данном\s+случае\s+затронулось|очерк\w*\s+по\s+(?:разным\s+)?изделиям'),
+    ('Инструкция', r'инструкц|как\s+(?:носить|использовать|работать\s+с|правильно\s+фот(?:ать|ографировать))|достаточно\s+ли\s+одного\s+фото'),
+    ('Ответы на вопросы', r'тут\s+(?:ещ[её]\s+)?спросили|полетели\s+вопросы|ещ[её]\s+некоторые\s+вопросы|ответы?\s+на\s+вопросы?'),
     ('Аудиофайлы', r'аудио'),
     ('Чудесный Расклад', r'расклад'),
-    ('Трансляционная зарядка', r'трансл[яю]ц\w*\s+заряд|дистанц\w*\s+заряд|тестов\w*\s+заряд|зарядк\w*\s+(?:предмет|издели|кулон|браслет|кольц|вещ|носител|джин|своих|по\s+фото)|оставить\s+зарядк|скидк\w*\s+на\s+заряд'),
+    ('Трансляционная зарядка', r'трансл[яю]ц\w*\s+заряд|дистанц\w*\s+заряд|тестов\w*\s+заряд|зарядк\w*\s+(?:предмет|издели|кулон|браслет|кольц|вещ|носител|джин|своих|по\s+фото)|предмет\w*\s+на\s+зарядку|заряжаем\w*\s+предмет|оставить\s+зарядк|скидк\w*\s+на\s+заряд|цены?\s+и\s+скидки\s+на\s+[«"]?зарядку'),
 ]
 # Изделия, чьи названия — обычные слова: ищем только рядом со словами «изделие», «самоделка» и т. п.
 GENERIC = {'Чудо', 'Любовь', 'Нити', 'Женское', 'Мужское', 'Река', 'Цифры', 'ПК', 'Прото', 'Небо', 'Оздоровительная',
-           'Очистительная', 'Перезагрузка подсознания', 'Чрезвычайная ситуация', 'Путь к цели', 'Бизнес Коннект',
+           'Очистительная', 'Перезагрузка подсознания', 'Чрезвычайная ситуация', 'Путь к цели',
            'Кармическое исцеление', 'Изучение языков', 'Потоки времени', 'Другие изделия', 'Браслет Жизни: общие материалы'}
 EXTRA_ALIASES = {'Л-ринг': [r'л-?ринг', r'l-?ring'], 'Чудо 2': [r'чуд[оа]\s*-?\s*2'], 'Джин / Джинни': [r'джинн?и?\b'],
                  'АМБ3': [r'амб\s*-?\s*3'], 'Небо2': [r'небо\s*-?\s*2'], 'ПК-Левелс': [r'пк\s*-?\s*левелс'],
+                 'Бизнес Коннект': [r'бизнес\s*-?\s*коннект\w*'],
                  'Энергия2 (Э2)': [r'энерги[яи]\s*-?\s*2'], 'Энергия3': [r'энерги[яи]\s*-?\s*3']}
 CONTEXT = r'(?:издели\w*|самоделк\w*|кулон\w*|браслет\w*|кольц\w*|модул\w*|трансляци\w*)\s+[«"“]?'
 
@@ -285,11 +287,24 @@ def _dedupe(seq):
     return out
 
 
+def detect_online_translation(text):
+    """Определяет, идёт ли речь именно об онлайн-трансляциях в ЛК (/translation), а не о зарядке или оговорке."""
+    cleaned = re.sub(
+        r'трансл[яю]ционн\w*\s+заряд\w*|заряд\w*\s+трансл[яю]ционн\w*|'
+        r'прям\w*\s+трансляци\w*|видео\s*-?\s*трансляци\w*|'
+        r'трансляци\w*\s+(?:вебинар|эфир|встреч|на\s+youtube|в\s+youtube|в\s+зум|в\s+zoom)|'
+        r'издели\w*/трансляци\w*/самоделк\w*|самодел\w*[-\s]+тест\w*[-\s]+трансляц\w*',
+        ' ', text, flags=re.I
+    )
+    return bool(re.search(r'\bтрансляци[яиюей]\w*\b', cleaned, re.I))
+
+
 def tag(text, index, prod_pats, prod_to_shop):
     types = [t['label'] for t in index['types']]
     low = text.lower()
-    head = low[:400]  # тип смотрим по началу поста, иначе длинные тексты получают всё подряд
-    ty = [types.index(name) for name, rx in TYPE_RULES if name in types and re.search(rx, text[:400] if rx.startswith('^') else head, re.M)]
+    head = low[:500]  # тип смотрим по началу поста, иначе длинные тексты получают всё подряд
+    ty = [types.index(name) for name, rx in TYPE_RULES
+          if name in types and re.search(rx, text[:400] if rx.startswith('^') else (low if name == 'Трансляционная зарядка' else head), re.M)]
     p = _dedupe(idx for idx, rx in prod_pats if rx.search(text))
     # «Чудо» не ставим, если нашлось только «Чудо 2»
     labels = [x['label'] for x in index['products']]
@@ -299,12 +314,19 @@ def tag(text, index, prod_pats, prod_to_shop):
             p.remove(c1)
     if not ty:
         ty = [types.index('Комментарии автора')] if 'Комментарии автора' in types else []
+    price_idx = types.index('Цены и акции') if 'Цены и акции' in types else -1
+    cat_s = 0
+    # Общий прайс-лист или акция на весь каталог — не вываливаем 8+ изделий в теги и ссылки
+    if price_idx in ty and len(p) >= 8:
+        p = []
+        cat_s = 1
     rev = types.index('Отзывы') if 'Отзывы' in types else -1
     tst = types.index('Тестирование') if 'Тестирование' in types else -1
     r = list(p) if rev in ty else []
     tr = list(p) if rev in ty and tst in ty else []
     l = sorted({prod_to_shop[x] for x in p if x in prod_to_shop})
-    return ty, p, r, tr, l
+    flags = {'tr_s': 1 if detect_online_translation(text) else 0, 'cat_s': cat_s}
+    return ty, p, r, tr, l, flags
 
 
 def _build_gemini_prompt(text, type_labels, prod_labels):
@@ -313,29 +335,52 @@ def _build_gemini_prompt(text, type_labels, prod_labels):
         for parent, mods, _ in MODULE_RULES
     )
     return (
-        'Ты — разметчик постов Telegram-канала Quantum Magic (UnderMind).\n'
-        'Определи теги для текста поста ниже и верни ТОЛЬКО валидный JSON.\n\n'
+        'Ты — внимательный редактор и разметчик постов Telegram-канала Quantum Magic (UnderMind).\n'
+        'Прочитай пост ЦЕЛИКОМ, пойми его ГЛАВНЫЙ СМЫСЛ и намерение автора, а не просто ищи знакомые слова!\n'
+        'Верни ТОЛЬКО валидный JSON.\n\n'
         'Допустимые типы материалов (выбирай ТОЛЬКО точные названия из этого списка):\n'
         + json.dumps(type_labels, ensure_ascii=False) + '\n\n'
         'Допустимые изделия (выбирай ТОЛЬКО точные названия из этого списка):\n'
         + json.dumps(prod_labels, ensure_ascii=False) + '\n\n'
         'Правила склейки модулей с родительскими изделиями (указывай родительское изделие вместо модуля):\n'
         + module_lines + '\n\n'
-        'Строгие правила разметки:\n'
-        '1. Игнорируй отрицания (например, «не про Навигатор», «не все про Навигатор», «кроме Чуда») — '
+        'Строгие правила логики разметки:\n'
+        '1. СМОТРИ НА КОНТЕКСТ, НЕ НА ОТДЕЛЬНЫЕ СЛОВА: ставь тип материала или изделие только если пост '
+        'реально об этом (главная тема или существенная часть), а не из-за мимолётно брошенной фразы.\n'
+        '2. Игнорируй отрицания (например, «не про Навигатор», «не все про Навигатор», «кроме Чуда») — '
         'не добавляй изделие, если автор пишет, что речь не о нём.\n'
-        '2. Игнорируй разговорные, образные и общие слова (например, «типа чудо же!», «просто любовь», '
-        '«чистое небо», «река жизни», «нить повествования»), если они не обозначают конкретное изделие или программу.\n'
-        '3. Если ни один тип материала не подходит явно, укажи ["Комментарии автора"].\n'
-        '4. Поле "review_products" заполняй только если среди типов есть "Отзывы" — укажи только те изделия из '
+        '3. Игнорируй разговорные, образные и общие слова (например, «типа чудо же!», «просто любовь», '
+        '«чистое небо», «река жизни», «нить повествования»), если они не обозначают конкретное изделие.\n'
+        '4. "Вебинары и эфиры": ставь этот тип для вебинаров, прямых эфиров, а также совместных видео/аудио '
+        'записей, созвонов и бесед Михаила с кем-то (даже если слова «эфир» или «вебинар» нет в тексте, '
+        'например: «потрепались с Сергеем», «запись вышла», «созвонились без плана»).\n'
+        '5. "Практикум": ставь ТОЛЬКО если пост действительно посвящён Практикуму (отзыв на Практикум, '
+        'стоимость/набор/условия Практикума, разбор занятий). НЕ ставь на мимолётные фразы вроде '
+        '«подробнее с этим разбираемся на Практикуме» или «участникам Практикума понятно».\n'
+        '6. "Ответы на вопросы": ставь ТОЛЬКО если автор реально ОТВЕЧАЕТ на вопросы читателей '
+        '(«тут спросили… я ответил», «полетели вопросы», разбор вопросов). НЕ ставь, если автор просто '
+        'предлагает их задавать («не стесняйтесь задавать вопросы»).\n'
+        '7. "Инструкция": ставь, если автор объясняет, как что-то правильно делать (например, как правильно '
+        'сфотографировать предмет на зарядку, как носить или применять изделие).\n'
+        '8. "Трансляционная зарядка": ставь, если пост заметно посвящён зарядке физических предметов по фото, '
+        'правилам, ценам или скидкам на зарядку. НЕ ставь на переносные выражения («заряд энергии», '
+        '«утренняя зарядка») и мимолётные скобки («затрагивает и кулоны, и зарядку предметов»).\n'
+        '9. ОБЩИЙ ПРАЙС ИЛИ АКЦИЯ НА ВЕСЬ КАТАЛОГ ("is_catalog_overview"): если это пост со списком цен '
+        'или скидками на ВЕСЬ ассортимент (упоминается 8 и более разных изделий в виде перечня/прайса), '
+        'верни "is_catalog_overview": true и НЕ вываливай все изделия в "products" (оставь "products": [] '
+        'или укажи только 1–2 изделия, если о них есть отдельный акцент вне списка).\n'
+        '10. ОНЛАЙН-ТРАНСЛЯЦИИ ("is_online_translation"): ставь true ТОЛЬКО если в посте реально обсуждаются '
+        'онлайн-трансляции в личном кабинете (подписка/включение программ на человека, группу или помещение). '
+        'НЕ путай с «Трансляционной зарядкой» предметов и НЕ ставь на беглые перечисления вроде '
+        '«изделия/трансляции/самоделки дают пинок».\n'
+        '11. Если ни один тип материала не подходит явно, укажи ["Комментарии автора"].\n'
+        '12. Поле "review_products" заполняй только если среди типов есть "Отзывы" — укажи только те изделия из '
         '"products", на которые в посте реально есть отзыв (иначе []).\n'
-        '5. Поле "test_review_products" заполняй только если среди типов есть и "Отзывы", и "Тестирование" — '
-        'укажи изделия из "review_products", отзывы на которые относятся к тестированию (иначе []).\n'
-        '6. Ставь тип "Трансляционная зарядка", если в посте упоминается трансляционная, дистанционная или '
-        'тестовая зарядка предметов/украшений/изделий по фото, сохранение/продление зарядки или скидки/условия на зарядку '
-        '(не ставь на переносные выражения вроде «заряд энергии», «эмоциональный заряд», «утренняя зарядка»).\n\n'
+        '13. Поле "test_review_products" заполняй только если среди типов есть и "Отзывы", и "Тестирование" — '
+        'укажи изделия из "review_products", отзывы на которые относятся к тестированию (иначе []).\n\n'
         'Верни JSON строго вида:\n'
-        '{"types": [...], "products": [...], "review_products": [...], "test_review_products": [...]}\n\n'
+        '{"types": [...], "products": [...], "review_products": [...], "test_review_products": [...], '
+        '"is_catalog_overview": false, "is_online_translation": false}\n\n'
         'Текст поста:\n' + text
     )
 
@@ -356,8 +401,11 @@ def tag_gemini(text, index, prod_to_shop, api_key):
                     'products': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
                     'review_products': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
                     'test_review_products': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+                    'is_catalog_overview': {'type': 'BOOLEAN'},
+                    'is_online_translation': {'type': 'BOOLEAN'},
                 },
-                'required': ['types', 'products', 'review_products', 'test_review_products'],
+                'required': ['types', 'products', 'review_products', 'test_review_products',
+                             'is_catalog_overview', 'is_online_translation'],
             },
         },
     }
@@ -392,14 +440,20 @@ def tag_gemini(text, index, prod_to_shop, api_key):
     ty = _dedupe(type_labels.index(t) for t in (data.get('types') or []) if isinstance(t, str) and t in type_labels)
     if not ty and 'Комментарии автора' in type_labels:
         ty = [type_labels.index('Комментарии автора')]
+    cat_s = 1 if data.get('is_catalog_overview') else 0
+    tr_s = 1 if data.get('is_online_translation') else 0
     p = norm_prods(data.get('products'))
+    price_idx = type_labels.index('Цены и акции') if 'Цены и акции' in type_labels else -1
+    if (cat_s or (price_idx in ty and len(p) >= 8)):
+        cat_s = 1
+        p = []
     rev_idx = type_labels.index('Отзывы') if 'Отзывы' in type_labels else -1
     tst_idx = type_labels.index('Тестирование') if 'Тестирование' in type_labels else -1
-    r = norm_prods(data.get('review_products')) if rev_idx in ty else []
+    r = norm_prods(data.get('review_products')) if (rev_idx in ty and not cat_s) else []
     for idx in r:
         if idx not in p:
             p.append(idx)
-    if rev_idx in ty and tst_idx in ty:
+    if rev_idx in ty and tst_idx in ty and not cat_s:
         raw_tr = data.get('test_review_products')
         tr = norm_prods(raw_tr) if raw_tr is not None else list(r)
         for idx in tr:
@@ -410,16 +464,22 @@ def tag_gemini(text, index, prod_to_shop, api_key):
     else:
         tr = []
     l = sorted({prod_to_shop[x] for x in p if x in prod_to_shop})
-    return ty, p, r, tr, l
+    flags = {'tr_s': tr_s, 'cat_s': cat_s}
+    return ty, p, r, tr, l, flags
 
 
 def tag_post(text, index, prod_pats, prod_to_shop, api_key=None):
     if api_key:
         try:
-            return tag_gemini(text, index, prod_to_shop, api_key)
+            res = tag_gemini(text, index, prod_to_shop, api_key)
+            return res + ('gemini',)
         except Exception as e:
-            print('Gemini tagger fallback:', type(e).__name__, str(e), file=sys.stderr)
-    return tag(text, index, prod_pats, prod_to_shop)
+            err = '%s: %s' % (type(e).__name__, str(e)[:120])
+            print('Gemini tagger fallback:', err, file=sys.stderr)
+            res = tag(text, index, prod_pats, prod_to_shop)
+            return res + ('fallback (%s)' % err,)
+    res = tag(text, index, prod_pats, prod_to_shop)
+    return res + ('fallback (no GEMINI_API_KEY)',)
 
 
 def product_shop_map(index):
@@ -462,6 +522,7 @@ def run(store, now=None):
         return texts_cache[year]
 
     report = {'run': now.isoformat(timespec='seconds'), 'last_seen_before': last_seen,
+              'gemini_key': 'present' if api_key else 'missing',
               'added': [], 'merged': [], 'skipped': [], 'check': []}
     new_posts, prev_msg = [], None
     owner = {}  # номер сообщения -> запись (для склейки)
@@ -490,23 +551,25 @@ def run(store, now=None):
         else:
             d = msg['time'].astimezone(MSK).strftime('%Y-%m-%d')
             title, body = split_title(msg['text'])
-            ty, p, r, tr, l = tag_post(msg['text'], index, prod_pats, prod_to_shop, api_key=api_key)
+            ty, p, r, tr, l, tflags, tagger = tag_post(msg['text'], index, prod_pats, prod_to_shop, api_key=api_key)
             post = {'i': msg['id'], 'd': d, 't': title, 'x': excerpt(body, EXCERPT_TITLED if title else EXCERPT), 'ty': ty, 'p': p, 'r': r, 'tr': tr}
             if l:
                 post['l'] = l
-            cleaned_tr = re.sub(r'трансл[яю]ционн\w*\s+заряд\w*|заряд\w*\s+трансл[яю]ционн\w*|прям\w*\s+трансляци\w*|видео\s*-?\s*трансляци\w*|трансляци\w*\s+(?:вебинар|эфир|встреч|на\s+youtube|в\s+youtube|в\s+зум|в\s+zoom)', ' ', msg['text'], flags=re.I)
-            if re.search(r'\bтрансляци[яиюей]\w*\b', cleaned_tr, re.I):
+            if tflags.get('tr_s'):
                 post['tr_s'] = 1
+            if tflags.get('cat_s'):
+                post['cat_s'] = 1
             texts_for(d[:4])[str(msg['id'])] = msg['text']
             new_posts.append(post)
             owner[msg['id']] = post
             flags = []
             if re.search(SERVICE_HINTS, msg['text'], re.I) or len(msg['text']) < 40:
                 flags.append('возможно служебное — решите, оставить ли')
-            if not p:
+            if not p and not tflags.get('cat_s'):
                 flags.append('изделие не определилось')
             report['added'].append({'i': msg['id'], 'd': d, 'tipy': [index['types'][k]['label'] for k in ty],
                                     'izdeliya': [index['products'][k]['label'] for k in p],
+                                    'tagger': tagger,
                                     'nachalo': msg['text'][:120], 'flags': flags,
                                     'telegram': 'https://t.me/%s/%d' % (CHANNEL, msg['id'])})
             if flags:
